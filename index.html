@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Hybrid Crypto Demo — Frontend</title>
+<style>
+  body{font-family:Inter,system-ui,Arial;margin:18px;background:#0f172a;color:#e6eef8}
+  .card{background:#071029;padding:18px;border-radius:10px;box-shadow:0 6px 18px rgba(2,6,23,.6);max-width:980px;margin:14px auto}
+  h1{margin:0 0 8px;font-size:20px}
+  label{display:block;margin-top:8px;font-size:13px;color:#b9d1ef}
+  button{margin-top:8px;padding:8px 12px;border-radius:8px;border:0;background:#1f6feb;color:#fff;cursor:pointer}
+  input[type="text"], textarea, select{width:100%;padding:8px;margin-top:6px;border-radius:8px;border:1px solid #123; background:#082034;color:#e6eef8}
+  .row{display:flex;gap:12px}
+  .col{flex:1}
+  pre{background:#021022;padding:10px;border-radius:8px;overflow:auto;color:#bfe0ff}
+  small{color:#9cc0ea}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Hybrid Crypto — Frontend Demo (AES + RSA wrapping)</h1>
+  <small>Simulates outer attribute-based wrapping by wrapping AES key per attribute. Demo only — not full ABE/HE.</small>
+
+  <hr>
+
+  <label>1) Create / Manage Attributes (each attribute gets an RSA keypair)</label>
+  <div id="attributesList"></div>
+  <div style="margin-top:8px">
+    <input id="attrName" placeholder="Attribute name (e.g., role:doctor)" />
+    <button id="createAttrBtn">Create Attribute (generate RSA keypair)</button>
+  </div>
+
+  <hr>
+
+  <label>2) Data to encrypt</label>
+  <textarea id="plainText" rows="6" placeholder="Type sensitive data here..."></textarea>
+  <label>Select allowed attributes (those attributes' holders will be able to decrypt)</label>
+  <div id="allowedAttrs"></div>
+  <div class="row">
+    <div class="col"><button id="encryptBtn">Encrypt (produce ciphertext JSON)</button></div>
+    <div class="col"><button id="importCipherBtn">Import Ciphertext JSON</button></div>
+  </div>
+  <input type="file" id="fileInput" style="margin-top:6px" />
+
+  <hr>
+
+  <label>3) Ciphertext / Export</label>
+  <button id="downloadCipherBtn">Download Ciphertext JSON</button>
+  <pre id="cipherOutput">[no ciphertext yet]</pre>
+
+  <hr>
+
+  <label>4) Decrypt (select attribute private key)</label>
+  <div>
+    <select id="attrForDecrypt"><option value="">-- choose attribute --</option></select>
+    <button id="decryptBtn">Decrypt</button>
+    <button id="exportPrivBtn">Export Selected Private Key PEM</button>
+    <button id="importPrivBtn">Import Private Key PEM</button>
+  </div>
+  <pre id="decryptOutput">[decrypted text will appear here]</pre>
+
+  <hr>
+  <small>Notes: Uses WebCrypto RSA-OAEP (RSA-2048) and AES-GCM (256). Integrity uses SHA-256.</small>
+</div>
+
+<script>
+/*
+  Hybrid demo:
+  - Attributes: map name -> {pubKey, privKey} (CryptoKey objects)
+  - Encrypt:
+      * generate AES-GCM key
+      * encrypt plaintext
+      * for each allowed attribute: wrapKey(AESkey, attribute.pubKey)
+      * construct JSON: {ciphertext: base64, iv, wrappers: {attrName: base64WrappedKey}, algo info, hash}
+  - Decrypt:
+      * pick attribute, use its private key to unwrapKey(wrappedKey) -> AESKey
+      * decrypt ciphertext with IV
+*/
+
+const attrStore = {}; // attrName -> {pubKey, privKey}
+let latestCipher = null;
+
+// utils: buffer/base64/PEM helpers
+const buf2b64 = b=>btoa(String.fromCharCode(...new Uint8Array(b)));
+const b642buf = s=>Uint8Array.from(atob(s), c=>c.charCodeAt(0)).buffer;
+
+async function exportCryptoKeyToPem(key){
+  const exported = await crypto.subtle.exportKey(
+    key.type === "private" || key.type === "public" ? "pkcs8" : "raw", key
+  ).catch(async err=>{
+    // Try different formats
+    if(key.type === "public") return await crypto.subtle.exportKey('spki', key);
+    if(key.type === "private") return await crypto.subtle.exportKey('pkcs8', key);
+    return await crypto.subtle.exportKey('raw', key);
+  });
+  if(exported instanceof ArrayBuffer){
+    const b64 = buf2b64(exported);
+    if(key.type === "public"){
+      return `-----BEGIN PUBLIC KEY-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END PUBLIC KEY-----`;
+    } else if(key.type === "private"){
+      return `-----BEGIN PRIVATE KEY-----\n${b64.match(/.{1,64}/g).join('\n')}\n-----END PRIVATE KEY-----`;
+    } else {
+      return b64;
+    }
+  }
+  return exported;
+}
+
+async function importRsaPem(pem, usage){
+  // pem -> CryptoKey (private or public).
+  const clean = pem.replace(/-----(BEGIN|END) (PUBLIC|PRIVATE) KEY-----/g,'').replace(/\s+/g,'');
+  const ab = b642buf(clean);
+  const fmt = pem.includes('PRIVATE KEY') ? 'pkcs8' : 'spki';
+  return await crypto.subtle.importKey(fmt, ab, {name:"RSA-OAEP", hash:"SHA-256"}, true, usage);
+}
+
+function updateAttrUI(){
+  const el = document.getElementById('attributesList');
+  el.innerHTML = '';
+  const allowed = document.getElementById('allowedAttrs'); allowed.innerHTML='';
+  const decryptSel = document.getElementById('attrForDecrypt'); decryptSel.innerHTML = '<option value="">-- choose attribute --</option>';
+  for(const name of Object.keys(attrStore)){
+    const div = document.createElement('div');
+    div.innerHTML = `<strong>${name}</strong> — <small>RSA-2048</small> 
+      <button data-name="${name}" class="exportPub">Export Pub PEM</button>
+      <button data-name="${name}" class="exportPriv">Export Priv PEM</button>
+      <button data-name="${name}" class="deleteAttr">Delete</button>`;
+    el.appendChild(div);
+
+    // allowed check
+    const c = document.createElement('label');
+    c.innerHTML = `<input type="checkbox" data-name="${name}" class="allowedChk"> ${name}`;
+    allowed.appendChild(c);
+
+    // add to decrypt select
+    const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+    decryptSel.appendChild(opt);
+  }
+}
+
+// generate attribute RSA keypair
+document.getElementById('createAttrBtn').addEventListener('click', async ()=>{
+  const name = (document.getElementById('attrName').value||'').trim();
+  if(!name){ alert('Enter attribute name'); return; }
+  if(attrStore[name]){ alert('Attribute exists'); return; }
+  const keyPair = await crypto.subtle.generateKey({name:"RSA-OAEP", modulusLength:2048, publicExponent:new Uint8Array([1,0,1]), hash:"SHA-256"}, true, ["encrypt","decrypt","wrapKey","unwrapKey"]);
+  attrStore[name] = {pubKey:keyPair.publicKey, privKey:keyPair.privateKey};
+  document.getElementById('attrName').value='';
+  updateAttrUI();
+});
+
+// delegate click handlers for export/delete
+document.addEventListener('click', async (ev)=>{
+  if(ev.target.matches('.exportPub')){
+    const name = ev.target.dataset.name;
+    const pem = await exportCryptoKeyToPem(attrStore[name].pubKey);
+    downloadText(`${name}-pub.pem`, pem);
+  }
+  if(ev.target.matches('.exportPriv')){
+    const name = ev.target.dataset.name;
+    const pem = await exportCryptoKeyToPem(attrStore[name].privKey);
+    downloadText(`${name}-priv.pem`, pem);
+  }
+  if(ev.target.matches('.deleteAttr')){
+    const name = ev.target.dataset.name;
+    if(confirm('Delete attribute '+name+' ?')){ delete attrStore[name]; updateAttrUI(); }
+  }
+});
+
+// encryption flow
+document.getElementById('encryptBtn').addEventListener('click', async ()=>{
+  const text = document.getElementById('plainText').value;
+  const fileInput = document.getElementById('fileInput');
+  let plainBytes;
+  if(fileInput.files && fileInput.files.length){
+    const f = fileInput.files[0];
+    plainBytes = new Uint8Array(await f.arrayBuffer());
+  } else {
+    plainBytes = new TextEncoder().encode(text);
+  }
+  // which attributes allowed?
+  const allowed = Array.from(document.querySelectorAll('.allowedChk')).filter(c=>c.checked).map(c=>c.dataset.name);
+  if(allowed.length===0){ if(!confirm('No attributes selected — nobody will be able to decrypt. Continue?')) return; }
+
+  // generate AES-GCM key
+  const aesKey = await crypto.subtle.generateKey({name:"AES-GCM", length:256}, true, ["encrypt","decrypt","wrapKey","unwrapKey"]);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt({name:"AES-GCM", iv}, aesKey, plainBytes);
+
+  // compute SHA-256 hash of plaintext (integrity)
+  const digest = await crypto.subtle.digest('SHA-256', plainBytes);
+
+  // for each allowed attribute, wrap AES key with attribute's public key
+  const wrappers = {};
+  for(const a of allowed){
+    const pub = attrStore[a].pubKey;
+    const wrapped = await crypto.subtle.wrapKey('raw', aesKey, pub, {name:"RSA-OAEP"});
+    wrappers[a] = buf2b64(wrapped);
+  }
+
+  const json = {
+    version:1,
+    created: new Date().toISOString(),
+    algo: {symmetric:"AES-GCM", wrap:"RSA-OAEP", hash:"SHA-256"},
+    iv: buf2b64(iv),
+    ciphertext: buf2b64(ciphertext),
+    wrappers,
+    integrity: buf2b64(digest)
+  };
+
+  latestCipher = json;
+  document.getElementById('cipherOutput').textContent = JSON.stringify(json, null, 2);
+});
+
+// export/download helper
+document.getElementById('downloadCipherBtn').addEventListener('click', ()=>{
+  if(!latestCipher){ alert('No ciphertext yet'); return; }
+  downloadText('ciphertext.json', JSON.stringify(latestCipher, null, 2));
+});
+function downloadText(filename, txt){
+  const a = document.createElement('a');
+  const blob = new Blob([txt], {type:'application/json'});
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}
+
+// import ciphertext JSON
+document.getElementById('importCipherBtn').addEventListener('click', ()=>{
+  const input = document.createElement('input');
+  input.type='file'; input.accept='.json,application/json';
+  input.onchange = async (e)=>{
+    const f = e.target.files[0];
+    if(!f) return;
+    const txt = await f.text();
+    try{
+      const obj = JSON.parse(txt);
+      latestCipher = obj;
+      document.getElementById('cipherOutput').textContent = JSON.stringify(obj, null, 2);
+      alert('Ciphertext loaded');
+    }catch(err){ alert('Invalid JSON'); }
+  };
+  input.click();
+});
+
+// decryption flow
+document.getElementById('decryptBtn').addEventListener('click', async ()=>{
+  const sel = document.getElementById('attrForDecrypt').value;
+  if(!sel){ alert('Pick an attribute'); return; }
+  if(!latestCipher){ alert('No ciphertext loaded'); return; }
+  const wrapperB64 = latestCipher.wrappers?.[sel];
+  if(!wrapperB64){ alert('This attribute is not authorized for this ciphertext'); return; }
+  try{
+    const wrapped = b642buf(wrapperB64);
+    const priv = attrStore[sel].privKey;
+    // unwrap key
+    const aesKey = await crypto.subtle.unwrapKey('raw', wrapped, priv, {name:"RSA-OAEP"}, {name:"AES-GCM", length:256}, true, ["decrypt"]);
+    const iv = b642buf(latestCipher.iv);
+    const cipher = b642buf(latestCipher.ciphertext);
+    const plainBuf = await crypto.subtle.decrypt({name:"AES-GCM", iv:new Uint8Array(iv)}, aesKey, cipher);
+    // integrity check
+    const digest = await crypto.subtle.digest('SHA-256', plainBuf);
+    const ok = buf2b64(digest) === latestCipher.integrity;
+    const asText = tryDecodeUtf8(plainBuf);
+    document.getElementById('decryptOutput').textContent = `Integrity valid: ${ok}\n\nDecrypted (first 1000 chars):\n${asText}`;
+  }catch(err){
+    console.error(err);
+    alert('Decryption failed: '+(err.message||err));
+  }
+});
+
+// export selected private key PEM
+document.getElementById('exportPrivBtn').addEventListener('click', async ()=>{
+  const name = document.getElementById('attrForDecrypt').value;
+  if(!name){ alert('Choose attribute'); return; }
+  const pem = await exportCryptoKeyToPem(attrStore[name].privKey);
+  downloadText(`${name}-priv.pem`, pem);
+});
+
+// import private key PEM (attach to attribute)
+document.getElementById('importPrivBtn').addEventListener('click', async ()=>{
+  const input = document.createElement('input'); input.type='file'; input.accept='.pem';
+  input.onchange = async (e)=>{
+    const f = e.target.files[0]; if(!f) return;
+    const txt = await f.text();
+    const usage = ["decrypt","unwrapKey"];
+    try{
+      const key = await importRsaPem(txt, usage);
+      const name = prompt('Attach this private key to attribute name (create new or use existing):');
+      if(!name) return;
+      if(!attrStore[name]) attrStore[name] = {};
+      attrStore[name].privKey = key;
+      // if no pubKey present, derive from private -> export/import (not directly possible). Mark user must import public separately.
+      alert('Private key imported for attribute: '+name + '\nIf you need the public key too, import it from its PEM.');
+      updateAttrUI();
+    }catch(err){ alert('Import failed: '+err); }
+  };
+  input.click();
+});
+
+// helper to decode utf-8 or show base64 if not text
+function tryDecodeUtf8(buf){
+  try{ return new TextDecoder().decode(buf); }catch(e){ return '(binary) '+buf2b64(buf); }
+}
+
+// import public/private PEM helper
+document.getElementById('attributesList').addEventListener('click', ()=>{ updateAttrUI(); });
+
+// small initial UI refresh
+updateAttrUI();
+</script>
+</body>
+</html>
